@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RF signal processing pipeline</title>
+<style>
+:root{--bg:#fff;--fg:#1f1f1d;--mut:#6b6a64;--card:#f4f3ee;--bd:#d8d6cc;--ac:#0f6e56;--pk:#d85a30;color-scheme:light dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1c1c1a;--fg:#ececE6;--mut:#a3a199;--card:#2a2a27;--bd:#444440;--ac:#5dcaa5;--pk:#f0997b}}
+:root[data-theme="dark"]{--bg:#1c1c1a;--fg:#ececE6;--mut:#a3a199;--card:#2a2a27;--bd:#444440;--ac:#5dcaa5;--pk:#f0997b;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0 auto;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;padding:16px;max-width:760px}
+h1{font-size:20px;font-weight:500;margin:0 0 4px}
+p.sub{color:var(--mut);margin:0 0 14px}
+.stages{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.st{flex:1 1 110px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;font-size:13px}
+.st b{display:block;font-weight:500}.st span{color:var(--mut)}
+.ctl{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px;font-size:14px}
+.ctl label{display:flex;flex-direction:column;gap:2px}
+.ctl input[type=range]{width:100%}
+.chk{flex-direction:row!important;align-items:center;gap:8px!important}
+canvas{width:100%;height:260px;border:1px solid var(--bd);border-radius:8px;background:var(--card);display:block}
+.tw{overflow-x:auto;margin-top:12px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--bd)}
+th{font-weight:500;color:var(--mut)}
+#info{color:var(--mut);font-size:13px;margin:8px 0 0}
+#wf{height:140px;margin-top:8px}
+</style></head><body>
+<h1>RF signal processing pipeline</h1>
+<p class="sub">Simulated IQ samples run through five stages in your browser. Adjust the controls to see each stage’s effect.</p>
+<div class="stages">
+<div class="st"><b>1 Acquire</b><span>IQ at 2.4 MS/s</span></div>
+<div class="st"><b>2 Condition</b><span>DC removal, decimate</span></div>
+<div class="st"><b>3 Transform</b><span>Welch PSD</span></div>
+<div class="st"><b>4 Extract</b><span>Floor, peaks, SNR</span></div>
+<div class="st"><b>5 Output</b><span>Detections</span></div>
+</div>
+<div class="ctl">
+<label>Noise level: <span id="nv"></span><input id="noise" type="range" min="0.02" max="0.3" step="0.01" value="0.05"></label>
+<label>Detection threshold: <span id="tv"></span><input id="thr" type="range" min="3" max="20" step="1" value="10"></label>
+<label>Carrier 1 frequency: <span id="fv"></span><input id="f1" type="range" min="20" max="280" step="5" value="120"></label>
+<label class="chk"><input id="dc" type="checkbox" checked> Remove DC offset</label>
+<label class="chk"><input id="dec" type="checkbox" checked> Decimate by 4 (with filter)</label>
+<label class="chk"><input id="burst" type="checkbox"> Burst carrier 2 (on/off)</label>
+<label>Carrier 1 type: <select id="mod"><option value="tone">Tone</option><option value="fm">FM (15 kHz deviation)</option><option value="bpsk">BPSK (250 kbaud)</option></select></label>
+<label>Spectrum shown after stage: <select id="stg"><option value="1">1 Acquire (raw)</option><option value="2">2 After DC removal</option><option value="3" selected>3 After decimation (final)</option></select></label>
+<label class="chk"><input id="live" type="checkbox"> Live (new noise every second)</label>
+</div>
+<canvas id="cv"></canvas>
+<canvas id="wf" aria-label="Spectrogram, time runs downward"></canvas>
+<p id="info"></p>
+<div class="tw"><table><thead><tr><th>Carrier</th><th>Level (dB)</th><th>SNR (dB)</th></tr></thead><tbody id="rows"></tbody></table></div>
+<textarea id="csv" readonly rows="4" aria-label="Detections as CSV" style="width:100%;margin-top:10px;background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:8px;font:13px monospace;box-sizing:border-box"></textarea>
+<button id="cp" style="margin-top:6px;padding:6px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;cursor:pointer">Copy CSV</button>
+<script>
+const FS=2.4e6,N=32768,NFFT=1024,$=id=>document.getElementById(id);let seed=7;
+function mulberry(a){return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function fft(re,im){const n=re.length;for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]]}}
+for(let len=2;len<=n;len<<=1){const a=-2*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a);for(let i=0;i<n;i+=len){let cr=1,ci=0;for(let k=0;k<len/2;k++){const u=i+k,v=u+len/2,tr=re[v]*cr-im[v]*ci,ti=re[v]*ci+im[v]*cr;re[v]=re[u]-tr;im[v]=im[u]-ti;re[u]+=tr;im[u]+=ti;const nr=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=nr}}}}
+function simulate(noise,f1,burst,mod){const r=mulberry(seed),g=()=>Math.sqrt(-2*Math.log(r()+1e-12))*Math.cos(2*Math.PI*r());
+const I=new Float64Array(N),Q=new Float64Array(N);
+for(let k=0;k<N;k++){const t=k/FS,p1=2*Math.PI*f1*t+(mod==='fm'?5*Math.sin(2*Math.PI*3e3*t):0),a1=mod==='bpsk'?((((Math.floor(k/240)*2654435761)>>>16)&1)?0.10:-0.10):0.10,p2=2*Math.PI*-200e3*t,a2=burst&&((k>>12)&1)?0:0.05;
+I[k]=a1*Math.cos(p1)+a2*Math.cos(p2)+0.02+noise*g()/Math.SQRT2;
+Q[k]=a1*Math.sin(p1)+a2*Math.sin(p2)+0.01+noise*g()/Math.SQRT2}
+return[I,Q]}
+function removeDC(x){let m=0;for(const v of x)m+=v;m/=x.length;return x.map(v=>v-m)}
+function decimate(x,D){const L=63,fc=0.45/D,h=[];let s=0;
+for(let i=0;i<L;i++){const m=i-(L-1)/2,sinc=m===0?2*fc:Math.sin(2*Math.PI*fc*m)/(Math.PI*m),w=0.54-0.46*Math.cos(2*Math.PI*i/(L-1));h.push(sinc*w);s+=sinc*w}
+const out=new Float64Array(Math.floor(x.length/D));
+for(let j=0;j<out.length;j++){let a=0;for(let i=0;i<L;i++){const k=j*D-i+(L>>1);if(k>=0&&k<x.length)a+=h[i]*x[k]}out[j]=a/s}
+return out}
+function welch(I,Q,fs){const hop=NFFT/2,w=new Float64Array(NFFT);let w2=0;
+for(let i=0;i<NFFT;i++){w[i]=0.5-0.5*Math.cos(2*Math.PI*i/NFFT);w2+=w[i]*w[i]}
+const acc=new Float64Array(NFFT);let cnt=0;
+for(let s=0;s+NFFT<=I.length;s+=hop){const re=new Float64Array(NFFT),im=new Float64Array(NFFT);
+for(let i=0;i<NFFT;i++){re[i]=I[s+i]*w[i];im[i]=Q[s+i]*w[i]}
+fft(re,im);for(let i=0;i<NFFT;i++)acc[i]+=re[i]*re[i]+im[i]*im[i];cnt++}
+const db=new Float64Array(NFFT),f=new Float64Array(NFFT);
+for(let i=0;i<NFFT;i++){const j=(i+NFFT/2)%NFFT;db[i]=10*Math.log10(acc[j]/cnt/(fs*w2)+1e-20);f[i]=(i-NFFT/2)*fs/NFFT}
+return[f,db]}
+function extract(f,db,thr){const s=[...db].sort((a,b)=>a-b),floor=s[s.length>>1],pk=[];
+for(let i=8;i<db.length-8;i++){if(db[i]<floor+thr)continue;let ok=true;for(let k=-10;k<=10;k++){const j=i+k;if(j>=0&&j<db.length&&db[j]>db[i]){ok=false;break}}if(ok)pk.push({f:f[i],l:db[i],snr:db[i]-floor})}
+return[floor,pk]}
+function spec(I,Q,fs){const hop=256,w=new Float64Array(NFFT);let w2=0;for(let i=0;i<NFFT;i++){w[i]=0.5-0.5*Math.cos(2*Math.PI*i/NFFT);w2+=w[i]*w[i]}
+const rows=[];for(let s=0;s+NFFT<=I.length;s+=hop){const re=new Float64Array(NFFT),im=new Float64Array(NFFT);for(let i=0;i<NFFT;i++){re[i]=I[s+i]*w[i];im[i]=Q[s+i]*w[i]}fft(re,im);const r=new Float64Array(NFFT);for(let i=0;i<NFFT;i++){const j=(i+NFFT/2)%NFFT;r[i]=10*Math.log10((re[j]*re[j]+im[j]*im[j])/(fs*w2)+1e-20)}rows.push(r)}return rows}
+function waterfall(rows,floor){const c=$('wf'),d=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*d;c.height=H*d;const x=c.getContext('2d');x.scale(d,d);let mx=-1e9;rows.forEach(r=>r.forEach(v=>{if(v>mx)mx=v}));const bw=W/NFFT,rh=H/rows.length;
+rows.forEach((r,y)=>r.forEach((v,i)=>{const u=Math.max(0,Math.min(1,(v-floor)/(mx-floor+1e-9)));x.fillStyle='hsl('+(230-200*u)+',70%,'+(20+40*u)+'%)';x.fillRect(i*bw,y*rh,bw+0.5,rh+0.5)}))}
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function plot(f,db,floor,thr,pk,fs){const c=$('cv'),d=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*d;c.height=H*d;
+const x=c.getContext('2d');x.scale(d,d);x.clearRect(0,0,W,H);
+const lo=Math.min(...db)-3,hi=Math.max(...db)+5,L=44,B=24,T=8,R=8;
+const X=v=>L+(v+fs/2)/fs*(W-L-R),Y=v=>T+(hi-v)/(hi-lo)*(H-T-B);
+x.font='11px system-ui';x.fillStyle=css('--mut');x.strokeStyle=css('--bd');x.lineWidth=1;
+for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4;x.beginPath();x.moveTo(L,Y(v));x.lineTo(W-R,Y(v));x.stroke();x.fillText(v.toFixed(0),4,Y(v)+4)}
+for(let i=0;i<=4;i++){const v=-fs/2+fs*i/4;x.textAlign='center';x.fillText((v/1e3).toFixed(0)+' kHz',X(v),H-6)}
+x.textAlign='left';x.setLineDash([4,4]);x.strokeStyle=css('--mut');x.beginPath();x.moveTo(L,Y(floor+thr));x.lineTo(W-R,Y(floor+thr));x.stroke();x.setLineDash([]);
+x.strokeStyle=css('--ac');x.lineWidth=1.5;x.beginPath();db.forEach((v,i)=>i?x.lineTo(X(f[i]),Y(v)):x.moveTo(X(f[i]),Y(v)));x.stroke();
+x.fillStyle=css('--pk');pk.forEach(p=>{x.beginPath();x.arc(X(p.f),Y(p.l),4,0,7);x.fill()})}
+function run(){const noise=+$('noise').value,thr=+$('thr').value;$('nv').textContent=noise.toFixed(2);$('tv').textContent=thr+' dB above floor';
+const f1=+$('f1').value*1e3,burst=$('burst').checked,mod=$('mod').value,stg=+$('stg').value;$('fv').textContent=(f1/1e3)+' kHz';let[I,Q]=simulate(noise,f1,burst,mod),fs=FS;
+if(stg>=2&&$('dc').checked){I=removeDC(I);Q=removeDC(Q)}
+if(stg>=3&&$('dec').checked){I=decimate(I,4);Q=decimate(Q,4);fs=FS/4}
+const[f,db]=welch(I,Q,fs),[floor,pk]=extract(f,db,thr);
+plot(f,db,floor,thr,pk,fs);waterfall(spec(I,Q,fs),floor);
+$('info').textContent='Sample rate '+(fs/1e3)+' kHz · noise floor '+floor.toFixed(1)+' dB/Hz · dashed line is the detection threshold. The lower plot is a spectrogram (time runs downward); turn on the burst option to see carrier 2 switch on and off.';
+$('rows').innerHTML=pk.length?pk.map(p=>'<tr><td>'+(p.f/1e3).toFixed(1)+' kHz</td><td>'+p.l.toFixed(1)+'</td><td>'+p.snr.toFixed(1)+'</td></tr>').join(''):'<tr><td colspan="3">No carriers above threshold</td></tr>';$('csv').value='freq_khz,level_db,snr_db\n'+pk.map(p=>(p.f/1e3).toFixed(1)+','+p.l.toFixed(1)+','+p.snr.toFixed(1)).join('\n')}
+['noise','thr','dc','dec','f1','burst','mod','stg'].forEach(i=>$(i).addEventListener('input',run));
+addEventListener('resize',run);setInterval(()=>{if($('live').checked){seed++;run()}},1000);$('cp').addEventListener('click',()=>{const t=$('csv');t.select();try{navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}$('cp').textContent='Copied';setTimeout(()=>$('cp').textContent='Copy CSV',1200)});run();
+</script></body></html>
